@@ -1,11 +1,11 @@
-## Interface: 30300
+## Interface: 50400
+## X-SIRUS-VERSION: 1
 ## Title: TomTom
-## Author: jnwhiteh
+## Author: Sirus
 ## Version: wowi:revision
-## Notes: |@Version: 3@|Acts as your portable navigation assistant
-## Notes-zhCN: |@Version: 3@|一个简单的导航助手。
-## Notes-ruRU: |@Version: 3@|Удобный портативный навигатор по игровой карте
-## Author: Cladhaire
+## Notes: Acts as your portable navigation assistant
+## Notes-zhCN: 一个简单的导航助手。
+## Notes-ruRU: Удобный портативный навигатор по игровой карте
 ## SavedVariables: TomTomDB, TomTomWaypoints
 ## X-Curse-Packaged-Version: r240-release
 ## X-Curse-Project-Name: TomTom

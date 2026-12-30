@@ -4,7 +4,7 @@
 
 -- Simple localization table for messages
 local L = TomTomLocals
-local Astrolabe = DongleStub("Astrolabe-0.4-Sirus")
+local Astrolabe = DongleStub("TomTom-Astrolabe-0.4")
 local ldb = LibStub("LibDataBroker-1.1")
 
 -- Speed up minimap updates
@@ -145,7 +145,7 @@ function TomTom:ADDON_LOADED(event, addon)
 		self.waydb.RegisterCallback(self, "OnProfileCopied", "ReloadWaypoints")
 		self.waydb.RegisterCallback(self, "OnProfileReset", "ReloadWaypoints")
 
-		self.tooltip = CreateFrame("GameTooltip", "TomTomTooltip", nil, "GameTooltipTemplate")
+		self.tooltip = TomTomTooltip
         self.tooltip:SetFrameStrata("DIALOG")
 
 		self.dropdown = CreateFrame("Frame", "TomTomDropdown", nil, "UIDropDownMenuTemplate")
@@ -153,10 +153,11 @@ function TomTom:ADDON_LOADED(event, addon)
 		self.waypoints = waypoints
 		self.waypointprofile = self.waydb.profile
 
-		self:RegisterEvent("PLAYER_LEAVING_WORLD")
 		self:RegisterEvent("PLAYER_ENTERING_WORLD", "ZoneChanged")
 		self:RegisterEvent("ZONE_CHANGED_NEW_AREA", "ZoneChanged")
-		self:RegisterEvent("WORLD_MAP_UPDATE", "ZoneChanged")
+		self:RegisterEvent("ZONE_CHANGED", "ZoneChanged")
+		self:RegisterEvent("ZONE_CHANGED_INDOORS", "ZoneChanged")
+		if RegisterAddonMessagePrefix then RegisterAddonMessagePrefix("TOMTOM2") end
 		self:RegisterEvent("CHAT_MSG_ADDON")
 
 		self:ReloadOptions()
@@ -187,9 +188,7 @@ function TomTom:ADDON_LOADED(event, addon)
 				local c,z,x,y = Astrolabe:GetCurrentPlayerPosition()
 				local opt = TomTom.db.profile
 
-				if x and y then
-					feed_coords.text = string.format("%s", RoundCoords(x, y, opt.feeds.coords_accuracy))
-				end
+				feed_coords.text = x and y and RoundCoords(x, y, opt.feeds.coords_accuracy) or "---"
 			end)
 		end
 	end
@@ -202,84 +201,94 @@ function TomTom:ReloadOptions()
 	self:ShowHideWorldCoords()
 	self:ShowHideCoordBlock()
 	self:ShowHideCrazyArrow()
-    self:EnableDisablePOIIntegration()
+	self:EnableDisablePOIIntegration()
+	self:RefreshCorpseArrow()
+	self:RefreshWaypoints()
+end
+
+local restoring = {}
+
+local function rememberEntry(data, zone, entry)
+	data.savedEntries = data.savedEntries or {}
+	local keys = data.savedEntries[zone] or {}
+	data.savedEntries[zone] = keys
+	keys[entry] = true
 end
 
 function TomTom:ReloadWaypoints()
-	local pc, pz = GetCurrentMapContinent(), GetCurrentMapZone()
-
-	for uid,value in pairs(waypoints) do
-		self:ClearWaypoint(uid)
+	StaticPopup_Hide("TOMTOM_REMOVE_ALL_CONFIRM")
+	if self.dropdown then
+		self.dropdown.uid = nil
+		if UIDROPDOWNMENU_OPEN_MENU == self.dropdown then CloseDropDownMenus() end
 	end
-
+	for uid in pairs(waypoints) do
+		if type(uid) == "number" then self:ClearWaypoint(uid) end
+	end
 	waypoints = {}
 	self.waypoints = waypoints
 	self.waypointprofile = self.waydb.profile
-	
-	for zone,data in pairs(self.waypointprofile) do
-		local c,z = self:GetCZ(zone)
-		local same = (c == pc) and (z == pz)
-		local minimap = self.profile.minimap.enable and (self.profile.minimap.otherzone or same)
-		local world = self.profile.worldmap.enable and (self.profile.worldmap.otherzone or same)
-		for idx,waypoint in ipairs(data) do
-			local coord,title = waypoint:match("^(%d+):(.*)$")
-			if not title:match("%S") then title = nil end
-			local x,y = self:GetXY(coord)
-			self:AddZWaypoint(c, z, x*100, y*100, title, false, minimap, world, nil, true)
+	for zone, data in pairs(self.waypointprofile) do
+		local c, z = self:GetCZ(zone)
+		if c and z and type(data) == "table" then
+			for _, waypoint in ipairs(data) do
+				if type(waypoint) == "string" then
+					local coord, title = waypoint:match("^(%d+):(.*)$")
+					local x, y = self:GetXY(coord)
+					if x and y then
+						if not title:match("[^ \t\r\n]") then title = nil end
+						local uid = self:AddZWaypoint(c, z, x*100, y*100, title, restoring, nil, nil, nil, true)
+						if uid then rememberEntry(waypoints[uid], zone, waypoint) end
+					end
+				end
+			end
 		end
 	end
+	if self.RefreshQuestWaypoint then self:RefreshQuestWaypoint(true) end
+	if self.RefreshCorpseArrow then self:RefreshCorpseArrow() end
 end
 
 function TomTom:ZoneChanged()
-	-- Update the visibility of the coordinate box
 	self:ShowHideCoordBlock()
+	self:ShowHideWorldCoords()
+	self:RefreshWaypoints()
+	self:ShowHideCrazyArrow()
 end
 
--- Hook some global functions so we know when the world map size changes
-local mapSizedUp = not (WORLDMAP_SETTINGS.size == WORLDMAP_WINDOWED_SIZE);
-hooksecurefunc("WorldMap_ToggleSizeUp", function()
-    mapSizedUp = true
-    TomTom:ShowHideWorldCoords()
-end)
-hooksecurefunc("WorldMap_ToggleSizeDown", function()
-    mapSizedUp = false
-    TomTom:ShowHideWorldCoords()
-end)
+local function worldCoords(frame)
+	local options = TomTom.profile.mapcoords
+	frame.Player:SetShown(options.playerenable)
+	frame.Cursor:SetShown(options.cursorenable)
+	frame:SetShown(options.playerenable or options.cursorenable)
+end
 
 function TomTom:ShowHideWorldCoords()
-	-- Bail out if we're not supposed to be showing this frame
-	if self.profile.mapcoords.playerenable or self.db.profile.mapcoords.cursorenable then
-		-- Create the frame if it doesn't exist
-		if not TomTomWorldFrame then
-			TomTomWorldFrame = CreateFrame("Frame", nil, WorldMapFrame)
-			TomTomWorldFrame.Player = TomTomWorldFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-			TomTomWorldFrame.Cursor = TomTomWorldFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-			TomTomWorldFrame:SetScript("OnUpdate", WorldMap_OnUpdate)
-		end
+	local map = WorldMapFrame
+	if not map or not map.ScrollContainer or not map.GetCanvas or not map:GetCanvas() then
+		self:RegisterEvent("ADDON_LOADED", "WorldMapLoaded")
+		return
+	end
+	if self.worldMap ~= map then
+		self.worldMap = map
+		self:AttachMap(map)
+		self:AttachWorldPins(map)
+		local frame = CreateFrame("Frame", nil, map)
+		frame:SetSize(1, 1)
+		frame:SetPoint("TOP", map.ScrollContainer, "TOP", 0, -10)
+		frame:SetFrameLevel(map.ScrollContainer:GetFrameLevel() + 30)
+		frame.Player = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		frame.Cursor = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		frame.Player:SetPoint("RIGHT", frame, "CENTER", -10, 0)
+		frame.Cursor:SetPoint("LEFT", frame, "CENTER", 10, 0)
+		frame:SetScript("OnUpdate", WorldMap_OnUpdate)
+		self.worldCoords = frame
+	end
+	worldCoords(self.worldCoords)
+end
 
-        if mapSizedUp then
-            TomTomWorldFrame.Player:SetPoint("RIGHT", WorldMapPositioningGuide, "BOTTOM", -15, 15)
-            TomTomWorldFrame.Cursor:SetPoint("LEFT", WorldMapPositioningGuide, "BOTTOM", 15, 15)
-        else
-            TomTomWorldFrame.Player:SetPoint("RIGHT", WorldMapPositioningGuide, "BOTTOM", -40, 2)
-            TomTomWorldFrame.Cursor:SetPoint("LEFT", WorldMapPositioningGuide, "BOTTOM", -15, 2)
-        end
-
-        TomTomWorldFrame.Player:Hide()
-		TomTomWorldFrame.Cursor:Hide()
-
-		if self.profile.mapcoords.playerenable then
-			TomTomWorldFrame.Player:Show()
-		end
-
-		if self.profile.mapcoords.cursorenable then
-			TomTomWorldFrame.Cursor:Show()
-		end
-
-		-- Show the frame
-		TomTomWorldFrame:Show()
-	elseif TomTomWorldFrame then
-		TomTomWorldFrame:Hide()
+function TomTom:WorldMapLoaded()
+	if WorldMapFrame and WorldMapFrame.ScrollContainer and WorldMapFrame.GetCanvas and WorldMapFrame:GetCanvas() then
+		self:UnregisterEvent("ADDON_LOADED")
+		self:ShowHideWorldCoords()
 	end
 end
 
@@ -296,7 +305,7 @@ function TomTom:ShowHideCoordBlock()
 			TomTomBlock:SetFrameStrata("LOW")
 			TomTomBlock:SetMovable(true)
 			TomTomBlock:EnableMouse(true)
-			TomTomBlock:SetClampedToScreen()
+			TomTomBlock:SetClampedToScreen(true)
 			TomTomBlock:RegisterForDrag("LeftButton")
 			TomTomBlock:RegisterForClicks("RightButtonUp")
 			TomTomBlock:SetPoint("TOP", Minimap, "BOTTOM", -20, -10)
@@ -351,66 +360,76 @@ local world_click_verify = {
 	["S"] = function() return IsShiftKeyDown() end,
 }
 
-local world_click_c, world_click_z, world_click_x, world_click_y
-
-WorldMapButton:HookScript("OnMouseDown", function(self, mouseButton)
-	world_click_c, world_click_z = GetCurrentMapContinent(), GetCurrentMapZone()
-	world_click_x, world_click_y = GetCurrentCursorPosition()
-end)
-
-WorldMapButton:HookScript("OnMouseUp", function(self, mouseButton)
-	local c,z,x,y = world_click_c, world_click_z, world_click_x, world_click_y
-	world_click_c, world_click_z, world_click_x, world_click_y = nil, nil, nil, nil
-
-	if mouseButton ~= "RightButton" or not c then
-		return
+function TomTom:ModifierDown(modifier)
+	if not modifier or not modifier:match("^[ACS]+$") then return false end
+	for key, fn in pairs(world_click_verify) do
+		if (not not modifier:find(key, 1, true)) ~= (not not fn()) then return false end
 	end
-
-	-- Check for all the modifiers that are currently set
-	for mod in TomTom.db.profile.worldmap.create_modifier:gmatch("[ACS]") do
-		if not world_click_verify[mod] or not world_click_verify[mod]() then
-			return
-		end
-	end
-
-	-- Actually try to add a note
-	if z == 0 or not x or not y then
-		return
-	end
-
-	local uid = TomTom:AddZWaypoint(c,z,x*100,y*100)
-
-	if uid and c > 0 and (GetCurrentMapContinent() ~= c or GetCurrentMapZone() ~= z) then
-		SetMapZoom(c, z)
-	end
-end)
-
-local function WaypointCallback(event, arg1, arg2, arg3)
-	if event == "OnDistanceArrive" then
-		TomTom:ClearWaypoint(arg1)
-	elseif event == "OnTooltipShown" then
-		local tooltip = arg1
-		if arg3 then
-			tooltip:SetText(L["TomTom waypoint"])
-			tooltip:AddLine(string.format(L["%s yards away"], math.floor(arg2)), 1, 1 ,1)
-			tooltip:Show()
-		else
-			tooltip.lines[2]:SetFormattedText(L["%s yards away"], math.floor(arg2), 1, 1, 1)
-		end
-	end
+	return true
 end
 
---[[-------------------------------------------------------------------
+local function placeWaypoint(map, button, x, y)
+	local opt = TomTom.profile.worldmap
+	if button ~= "RightButton" or not opt.clickcreate or not TomTom:ModifierDown(opt.create_modifier) then return false end
+	local area = Astrolabe:GetMapByID(map:GetMapID())
+	if not area or not x or not y then return false end
+	return TomTom:AddZWaypoint(area.c, area.z, x*100, y*100) ~= nil
+end
+
+function TomTom:AttachMap(map)
+	if map.AddCanvasClickHandler then
+		map:AddCanvasClickHandler(placeWaypoint, 95)
+	else
+		local start
+		map.ScrollContainer:HookScript("OnMouseDown", function(_, button)
+			start = nil
+			if button == "RightButton" then
+				local x, y = GetCurrentCursorPosition()
+				if x and y then start = {id = map:GetMapID(), x = x, y = y} end
+			end
+		end)
+		map.ScrollContainer:HookScript("OnMouseUp", function(_, button)
+			local clicked = start
+			start = nil
+			if clicked and clicked.id == map:GetMapID() then
+				local x, y = GetCurrentCursorPosition()
+				if x and y and math.abs(clicked.x - x) < 0.003 and math.abs(clicked.y - y) < 0.003 then
+					placeWaypoint(map, button, x, y)
+				end
+			end
+		end)
+	end
+	self:AttachQuestPins(map)
+end
+
 --  Dropdown menu code
 -------------------------------------------------------------------]]--
+
+function TomTom:RequestRemoveAll()
+	if not self.profile.general.confirmremoveall then
+		self.waydb:ResetProfile()
+		return
+	end
+	local request = {list = waypoints, settings = self.waydb.profile, entries = {}}
+	for uid, data in pairs(waypoints) do
+		if type(uid) == "number" then request.entries[uid] = data end
+	end
+	StaticPopup_Show("TOMTOM_REMOVE_ALL_CONFIRM", nil, nil, request)
+end
 
 StaticPopupDialogs["TOMTOM_REMOVE_ALL_CONFIRM"] = {
 	text = L["Are you sure you would like to remove ALL TomTom waypoints?"],
 	button1 = L["Yes"],
 	button2 = L["No"],
-	OnAccept = function()
+	OnAccept = function(_, request)
+		if not request or request.list ~= waypoints or request.settings ~= TomTom.waydb.profile then return end
+		for uid, data in pairs(waypoints) do
+			if type(uid) == "number" and request.entries[uid] ~= data then return end
+		end
+		for uid, data in pairs(request.entries) do
+			if waypoints[uid] ~= data then return end
+		end
 		TomTom.waydb:ResetProfile()
-		TomTom:ReloadWaypoints()
 	end,
 	timeout = 30,
 	whileDead = 1,
@@ -430,6 +449,7 @@ local dropdown_info = {
 			func = function()
 				local uid = TomTom.dropdown.uid
 				local data = waypoints[uid]
+				if not data then return end
 				TomTom:SetCrazyArrow(uid, TomTom.profile.arrow.arrival, data.title or L["TomTom waypoint"])
 			end,
 		},
@@ -453,6 +473,7 @@ local dropdown_info = {
 			func = function()
 				local uid = TomTom.dropdown.uid
 				local data = waypoints[uid]
+				if not data then return end
 				for uid in pairs(waypoints[data.zone]) do
 					TomTom:RemoveWaypoint(uid)
 				end
@@ -461,12 +482,7 @@ local dropdown_info = {
 		{ -- Remove ALL waypoints
 			text = L["Remove all waypoints"],
 			func = function()
-				if TomTom.db.profile.general.confirmremoveall then
-					StaticPopup_Show("TOMTOM_REMOVE_ALL_CONFIRM")
-				else
-					StaticPopupDialogs["TOMTOM_REMOVE_ALL_CONFIRM"].OnAccept()
-					return
-				end
+				if waypoints[TomTom.dropdown.uid] then TomTom:RequestRemoveAll() end
 			end,
 		},
 		{ -- Save this waypoint
@@ -475,32 +491,8 @@ local dropdown_info = {
 				return TomTom:UIDIsSaved(TomTom.dropdown.uid)
 			end,
 			func = function()
-				-- Check to see if it's already saved
 				local uid = TomTom.dropdown.uid
-				if TomTom:UIDIsSaved(uid) then
-					local data = waypoints[uid]
-					if data then
-						local key = string.format("%d:%s", data.coord, data.title or "")
-						local zone = data.zone
-						local sv = TomTom.waypointprofile[zone]
-
-						-- Find the entry in the saved variable
-						for idx,entry in ipairs(sv) do
-							if entry == key then
-								table.remove(sv, idx)
-								return
-							end
-						end
-					end
-				else
-					local data = waypoints[uid]
-					if data then
-						local key = string.format("%d:%s", data.coord, data.title or "")
-						local zone = data.zone
-						local sv = TomTom.waypointprofile[zone]
-						table.insert(sv, key)
-					end
-				end
+				TomTom:SetWaypointSaved(uid, not TomTom:UIDIsSaved(uid))
 			end,
 		},
 	},
@@ -529,7 +521,7 @@ local dropdown_info = {
 				-- Battleground
 				text = L["Send to battleground"],
 				func = function()
-					TomTom:SendWaypoint(TomTom.dropdown.uid, "BATTLEGROUND")
+					TomTom:SendWaypoint(TomTom.dropdown.uid, "INSTANCE_CHAT")
 				end
 			},
 			{
@@ -552,12 +544,13 @@ local function init_dropdown(self, level)
 
 	-- If a value has been set, try to find it at the current level
 	if level > 1 and UIDROPDOWNMENU_MENU_VALUE then
-		if info[UIDROPDOWNMENU_MENU_VALUE] then
+		if info and info[UIDROPDOWNMENU_MENU_VALUE] then
 			info = info[UIDROPDOWNMENU_MENU_VALUE]
 		end
 	end
 
 	-- Add the buttons to the menu
+	if not info then return end
 	for idx,entry in ipairs(info) do
 		if type(entry.checked) == "function" then
 			-- Make this button dynamic
@@ -579,42 +572,91 @@ function TomTom:InitializeDropdown(uid)
 end
 
 function TomTom:UIDIsSaved(uid)
-	local data = waypoints[uid]
-	if data then
-		local key = string.format("%d:%s", data.coord, data.title or "")
-		local zone = data.zone
-		local sv = TomTom.waypointprofile[zone]
-
-		-- Find the entry in the saved variable
-		for idx,entry in ipairs(sv) do
-			if entry == key then
-				return true
+	local data = type(uid) == "number" and waypoints[uid]
+	if not data or not data.savedEntries then return false end
+	for zone, keys in pairs(data.savedEntries) do
+		local list = rawget(self.waypointprofile, zone)
+		if type(list) == "table" then
+			for _, entry in ipairs(list) do
+				if keys[entry] then return true end
 			end
 		end
 	end
 	return false
 end
 
-function TomTom:SendWaypoint(uid, channel)
-	local data = waypoints[uid]
-	local msg = string.format("%s:%d:%s", data.zone, data.coord, data.title or "")
-	SendAddonMessage("TOMTOM2", msg, channel)
+function TomTom:SetWaypointSaved(uid, save)
+	local data = type(uid) == "number" and waypoints[uid]
+	if not data then return end
+	if save then
+		for other in pairs(waypoints[data.zone]) do
+			local point = waypoints[other]
+			if point and point.coord == data.coord and point.title == data.title and self:UIDIsSaved(other) then return end
+		end
+		local list = self.waypointprofile[data.zone]
+		if type(list) ~= "table" then return end
+		local key = string.format("%d:%s", data.coord, data.title or "")
+		rememberEntry(data, data.zone, key)
+		if not self:UIDIsSaved(uid) then table.insert(list, key) end
+	elseif data.savedEntries then
+		for zone, keys in pairs(data.savedEntries) do
+			local list = rawget(self.waypointprofile, zone)
+			if type(list) == "table" then
+				for i = #list, 1, -1 do
+					if keys[list[i]] then table.remove(list, i) end
+				end
+			end
+		end
+		data.savedEntries = nil
+	end
 end
 
-function TomTom:CHAT_MSG_ADDON(event, prefix, data, channel, sender)
-	if prefix ~= "TOMTOM2" then return end
-	if sender == UnitName("player") then return end 
+local channels = {PARTY = true, RAID = true, INSTANCE_CHAT = true, GUILD = true}
+function TomTom:SendWaypoint(uid, channel)
+	local data = type(uid) == "number" and waypoints[uid]
+	if not data or not channels[channel] or not SendAddonMessage then return end
+	if channel == "RAID" and not IsInRaid() or channel == "PARTY" and not IsInGroup()
+		or channel == "INSTANCE_CHAT" and not IsInGroup(LE_PARTY_CATEGORY_INSTANCE)
+		or channel == "GUILD" and not IsInGuild() then return end
+	local msg = string.format("%s:%d:%s", data.zone, data.coord, data.title or "")
+	if #msg <= 247 and not msg:find("[%z\001-\031\127|]") then SendAddonMessage("TOMTOM2", msg, channel) end
+end
 
-	local zone,coord,title = string.split(":", data)
-	if not title:match("%S") then
-		title = string.format(L["Waypoint from %s"], sender)
+local function acceptWaypoint(request)
+	if not request or not TomTom.profile.comm.enable then return end
+	local map, x, y = request.area, request.x, request.y
+	if TomTom:WaypointExists(map.c, map.z, x, y, request.title) then return end
+	if TomTom:AddZWaypoint(map.c, map.z, x, y, request.title, nil, nil, nil, nil, true) then
+		ChatFrame1:AddMessage(string.format(L["|cffffff78TomTom|r: Added '%s' (sent from %s) to zone %s"], request.title, request.sender, map.name))
 	end
+end
 
-	local c,z = self:GetCZ(zone)
-	local x,y = self:GetXY(tonumber(coord))
-	self:AddZWaypoint(c, z, x*100, y*100, title)
-	local msg = string.format(L["|cffffff78TomTom|r: Added '%s' (sent from %s) to zone %s"], title, sender, zone)
-	ChatFrame1:AddMessage(msg)
+StaticPopupDialogs["TOMTOM_RECEIVE_WAYPOINT"] = {
+	text = "%s",
+	button1 = L["Yes"],
+	button2 = L["No"],
+	OnAccept = function(self, request) acceptWaypoint(request or self.data) end,
+	timeout = 30,
+	whileDead = 1,
+	hideOnEscape = 1,
+}
+
+function TomTom:CHAT_MSG_ADDON(event, prefix, data, channel, sender)
+	if prefix ~= "TOMTOM2" or not self.profile.comm.enable or not channels[channel] then return end
+	if type(sender) ~= "string" or sender == "" or sender:match("^[^-]+") == UnitName("player") then return end
+	if type(data) ~= "string" or #data > 247 or data:find("[%z\001-\031\127|]") then return end
+	local zone, coord, title = data:match("^([^:]+):(%d+):(.*)$")
+	local area = zone and Astrolabe:GetMapByFile(zone)
+	local x, y = self:GetXY(coord)
+	if not area or not x or not y then return end
+	if not title:match("[^ \t\r\n]") then title = string.format(L["Waypoint from %s"], sender) end
+	local request = {area = area, x = x*100, y = y*100, title = title, sender = sender}
+	if self.profile.comm.prompt then
+		local label = string.format("%s\n%s\n%s (%.2f, %.2f)", string.format(L["Waypoint from %s"], sender), title, area.name, request.x, request.y)
+		StaticPopup_Show("TOMTOM_RECEIVE_WAYPOINT", label, nil, request)
+	else
+		acceptWaypoint(request)
+	end
 end
 
 --[[-------------------------------------------------------------------
@@ -637,20 +679,21 @@ end
 local function _both_tooltip_show(event, tooltip, uid, dist)
 	local data = waypoints[uid]
 
+	if not data then return end
 	tooltip:SetText(data.title or L["TomTom waypoint"])
 	if dist and tonumber(dist) then
 		tooltip:AddLine(string.format(L["%s yards away"], math.floor(dist)), 1, 1, 1)
 	else
 		tooltip:AddLine(L["Unknown distance"])
 	end
-	tooltip:AddLine(string.format(L["%s (%.2f, %.2f)"], data.zone, data.x, data.y), 0.7, 0.7, 0.7)
+	tooltip:AddLine(string.format(L["%s (%.2f, %.2f)"], data.name or data.zone, data.x, data.y), 0.7, 0.7, 0.7)
 	tooltip:Show()
 end
 
 local function _minimap_tooltip_show(event, tooltip, uid, dist)
 	if not TomTom.db.profile.minimap.tooltip then 
 		tooltip:Hide()
-		return
+		return false
 	end
 	return _both_tooltip_show(event, tooltip, uid, dist)
 end
@@ -658,16 +701,18 @@ end
 local function _world_tooltip_show(event, tooltip, uid, dist)
 	if not TomTom.db.profile.worldmap.tooltip then
 		tooltip:Hide()
-		return
+		return false
 	end
 	return _both_tooltip_show(event, tooltip, uid, dist)
 end
 
 local function _both_tooltip_update(event, tooltip, uid, dist)
+	local line = tooltip.lines[2] or _G["TomTomTooltipTextLeft2"]
+	if not line then return end
 	if dist and tonumber(dist) then
-		tooltip.lines[2]:SetFormattedText(L["%s yards away"], math.floor(dist), 1, 1, 1)
+		line:SetFormattedText(L["%s yards away"], math.floor(dist), 1, 1, 1)
 	else
-		tooltip.lines[2]:SetText(L["Unknown distance"])
+		line:SetText(L["Unknown distance"])
 	end
 end
 
@@ -683,71 +728,33 @@ local function _both_ping_arrival(event, uid, range, distance, lastdistance)
     end
 end
 
-local function _remove(event, uid)
-	local data = waypoints[uid]
-	local key = string.format("%d:%s", data.coord, data.title or "")
-	local zone = data.zone
-	local sv = TomTom.waypointprofile[zone]
-
-	-- Find the entry in the saved variable
-	for idx,entry in ipairs(sv) do
-		if entry == key then
-			table.remove(sv, idx)
-			break
-		end
-	end
-
-	-- Remove this entry from the waypoints table
-	waypoints[uid] = nil
-	if waypoints[zone] then
-		waypoints[zone][uid] = nil
-	end
-end
-
-local function noop() end
-
 function TomTom:RemoveWaypoint(uid)
-	local data = waypoints[uid]
+	if type(uid) ~= "number" then return end
+	self:SetWaypointSaved(uid, false)
 	self:ClearWaypoint(uid)
-
-	if data then
-		local key = string.format("%d:%s", data.coord, data.title or "")
-		local zone = data.zone
-		local sv = TomTom.waypointprofile[zone]
-
-		-- Find the entry in the saved variable
-		for idx,entry in ipairs(sv) do
-			if entry == key then
-				table.remove(sv, idx)
-				break
-			end
-		end
-	end
-
-	-- Remove this entry from the waypoints table
-	waypoints[uid] = nil
-	if data and data.zone and waypoints[data.zone] then
-		waypoints[data.zone][uid] = nil
-	end
 end
 
 -- TODO: Make this not suck
 function TomTom:AddWaypoint(x, y, desc, persistent, minimap, world, silent)
-	local c,z = GetCurrentMapContinent(), GetCurrentMapZone()
-
-	if not c or not z or c < 1 then
-		--self:Print("Cannot find a valid zone to place the coordinates")
-		return
+	if type(desc) == "number" and (persistent == nil or type(persistent) == "table") then
+		return self:AddMFWaypoint(x, 0, y, desc, persistent)
 	end
-
-	return self:AddZWaypoint(c, z, x, y, desc, persistent, minimap, world, silent)
+	local c, z = Astrolabe:GetCurrentPlayerPosition()
+	if not c or not z then return end
+	return self:AddZWaypoint(c, z, x, y, desc, persistent, minimap, world, nil, silent)
 end
 
-function TomTom:AddZWaypoint(c, z, x, y, desc, persistent, minimap, world, custom_callbacks, silent, crazy)
-	local callbacks
-	if custom_callbacks then
-		callbacks = custom_callbacks
-	else
+function TomTom:AddZWaypoint(c, z, x, y, desc, persistent, minimap, world, custom_callbacks, silent, crazy, arrivaldistance, cleardistance)
+	local area = Astrolabe:GetMap(c, z)
+	if not area or type(x) ~= "number" or type(y) ~= "number" then return end
+	local coord = self:GetCoord(x / 100, y / 100)
+	if not coord or desc and type(desc) ~= "string" then return end
+	if desc == "" then desc = nil end
+	arrivaldistance = tonumber(arrivaldistance) or self.profile.arrow.arrival
+	cleardistance = tonumber(cleardistance) or self.profile.persistence.cleardistance
+	local callbacks = custom_callbacks
+	if callbacks and type(callbacks) ~= "table" then return end
+	if not callbacks then
 		callbacks = {
 			minimap = {
 				onclick = _minimap_onclick,
@@ -757,67 +764,51 @@ function TomTom:AddZWaypoint(c, z, x, y, desc, persistent, minimap, world, custo
 			world = {
 				onclick = _world_onclick,
 				tooltip_show = _world_tooltip_show,
-				tooltip_update = _both_tooltip_show,
+				tooltip_update = _both_tooltip_update,
 			},
-			distance = {
-			},
+			distance = {},
 		}
-	end
-
-	local cleardistance = self.profile.persistence.cleardistance
-    local arrivaldistance = self.profile.arrow.arrival
-
-    if cleardistance == arrivaldistance then
-        callbacks.distance[cleardistance] = function(...)
-            _both_clear_distance(...);
-            _both_ping_arrival(...);
-        end
-    else
-        if cleardistance > 0 then
-            callbacks.distance[cleardistance] = _both_clear_distance
-        end
-        if arrivaldistance > 0 then
-            callbacks.distance[arrivaldistance] = _both_ping_arrival
-        end
+		if cleardistance > 0 and cleardistance == arrivaldistance then
+			callbacks.distance[cleardistance] = function(...)
+				_both_clear_distance(...)
+				_both_ping_arrival(...)
+			end
+		else
+			if cleardistance > 0 then callbacks.distance[cleardistance] = _both_clear_distance end
+			if arrivaldistance > 0 then callbacks.distance[arrivaldistance] = _both_ping_arrival end
+		end
 	end
 
 
 	-- Default values
 	if persistent == nil then persistent = self.profile.persistence.savewaypoints end
-	if minimap == nil then minimap = self.profile.minimap.enable end
-	if world == nil then world = self.profile.worldmap.enable end
 	if crazy == nil then crazy = self.profile.arrow.autoqueue end
 
-	local coord = self:GetCoord(x / 100, y / 100)
-	local zone = self:GetMapFile(c, z)	
-	
-	if not zone then 
-		return
-	end
+	local zone = area.file
 
 	-- Ensure there isn't already a waypoint at this location
 	if waypoints[zone] then
 		for uid in pairs(waypoints[zone]) do
 			local data = waypoints[uid]
-			if data.title == desc and data.coord == coord then
-				-- This is a duplicate waypoint, so return that uid
+			if data and data.title == desc and data.coord == coord and (data.savedEntries ~= nil) == not not persistent then
+				if crazy then self:SetCrazyArrow(uid, arrivaldistance, desc) end
 				return uid
 			end
 		end
 	end
 
 	local uid = self:SetWaypoint(c,z,x/100,y/100, callbacks, minimap, world)
-	if crazy then
-		self:SetCrazyArrow(uid, self.profile.arrow.arrival, desc)
-	end
-
+	if not uid then return end
 	waypoints[uid] = {
 		title = desc,
 		coord = coord,
 		x = x,
 		y = y,
 		zone = zone,
+		name = area.name,
+		mapID = area.id,
 	}
+	if crazy then self:SetCrazyArrow(uid, arrivaldistance, desc) end
 
 	if not waypoints[zone] then
 		waypoints[zone] = {}
@@ -825,15 +816,11 @@ function TomTom:AddZWaypoint(c, z, x, y, desc, persistent, minimap, world, custo
 
 	waypoints[zone][uid] = true
 
-	-- If this is a persistent waypoint, then add it to the waypoints table
-	if persistent then
-		local data = string.format("%d:%s", coord, desc or "")
-		table.insert(self.waypointprofile[zone], data)
-	end
+	if persistent and persistent ~= restoring then self:SetWaypointSaved(uid, true) end
 
 	if not silent and self.profile.general.announce then
 		local ctxt = RoundCoords(x/100, y/100, 2)
-        local msg = string.format(L["|cffffff78TomTom:|r Added a waypoint (%s%s%s) in %s"], desc and desc or "", desc and " - " or "", ctxt, zone)
+        local msg = string.format(L["|cffffff78TomTom:|r Added a waypoint (%s%s%s) in %s"], desc and desc or "", desc and " - " or "", ctxt, area.name)
 		ChatFrame1:AddMessage(msg)
 	end
 
@@ -841,105 +828,73 @@ function TomTom:AddZWaypoint(c, z, x, y, desc, persistent, minimap, world, custo
 end
 
 function TomTom:WaypointExists(c, z, x, y, desc)
-    local coord = self:GetCoord(x / 100, y / 100)
-    local zone = self:GetMapFile(c, z)	
-
-    if not zone then 
-        return
-    end
-
-    if waypoints[zone] then
-        for uid in pairs(waypoints[zone]) do
-            local data = waypoints[uid]
-            if data.title == desc then
-                return true
-            else
-                return false
-            end
-        end
-    end
-end
-
-function TomTom:SetCustomWaypoint(c,z,x,y,callback,minimap,world, silent)
-	return self:AddZWaypoint(c, z, x, y, desc, false, minimap, world, callback, silent)
-end
-
--- Code taken from HandyNotes, thanks Xinhuan
----------------------------------------------------------
--- Public functions for plugins to convert between MapFile <-> C,Z
---
-local continentMapFile = {
-	[WORLDMAP_COSMIC_ID] = "Cosmic", -- That constant is -1
-	[0] = "World",
-	[1] = "Kalimdor",
-	[2] = "Azeroth",
-	[3] = "Expansion01",
-}
-local reverseMapFileC = {}
-local reverseMapFileZ = {}
-for C = 1, #Astrolabe.ContinentList do
-	for Z = 1, #Astrolabe.ContinentList[C] do
-		local mapFile = Astrolabe.ContinentList[C][Z]
-		reverseMapFileC[mapFile] = C
-		reverseMapFileZ[mapFile] = Z
+	local zone = self:GetMapFile(c, z)
+	if desc == "" then desc = nil end
+	if not zone or not waypoints[zone] or type(x) ~= "number" or type(y) ~= "number" then return false end
+	local coord = self:GetCoord(x / 100, y / 100)
+	for uid in pairs(waypoints[zone]) do
+		local data = waypoints[uid]
+		if data and data.coord == coord and data.title == desc then return true, uid end
 	end
-end
-for C = -1, 3 do
-	local mapFile = continentMapFile[C]
-	reverseMapFileC[mapFile] = C
-	reverseMapFileZ[mapFile] = 0
+	return false
 end
 
-local lastC, lastZ = GetCurrentMapContinent(), GetCurrentMapZone()
-for C = 4, select("#", GetMapContinents()) do
-	SetMapZoom(C, 0)
-	local mapFile = GetMapInfo()
-	if mapFile and mapFile ~= "" and (not reverseMapFileC[mapFile] or reverseMapFileC[mapFile] == C) then
-		continentMapFile[C] = mapFile
-		if not reverseMapFileC[mapFile] then
-			reverseMapFileC[mapFile] = C
-			reverseMapFileZ[mapFile] = 0
-		end
-	end
-end
-SetMapZoom(lastC, lastZ)
-
-function TomTom:GetMapFile(C, Z)
-	if not C or not Z then return end
-	if Z == 0 then
-		return continentMapFile[C]
-	elseif C > 0 and Astrolabe.ContinentList[C] then
-		return Astrolabe.ContinentList[C][Z]
-	end
-end
-function TomTom:GetCZ(mapFile)
-	return reverseMapFileC[mapFile], reverseMapFileZ[mapFile]
+function TomTom:AddMFWaypoint(mapID, mapFloor, x, y, options)
+	local map = Astrolabe:GetMapByID(mapID)
+	if not map or not self:GetCoord(x, y) then return end
+	options = options or {}
+	if type(options) ~= "table" then return end
+	local persistent = options.persistent
+	if options.ephemeral then persistent = false end
+	return self:AddZWaypoint(map.c, map.z, x*100, y*100, options.title, persistent, options.minimap,
+		options.world, options.callbacks, options.silent, options.crazy, options.arrivaldistance, options.cleardistance)
 end
 
--- Public functions for plugins to convert between coords <--> x,y
+function TomTom:WaypointMFExists(mapID, mapFloor, x, y, desc)
+	local map = Astrolabe:GetMapByID(mapID)
+	if not map or not self:GetCoord(x, y) then return false end
+	return self:WaypointExists(map.c, map.z, x*100, y*100, desc)
+end
+
+function TomTom:SetCustomWaypoint(c, z, x, y, callback, minimap, world, silent)
+	return self:AddZWaypoint(c, z, x, y, nil, false, minimap, world, callback, silent)
+end
+
+function TomTom:GetMapFile(c, z)
+	local area = Astrolabe:GetMap(c, z)
+	return area and area.file
+end
+
+function TomTom:GetCZ(file)
+	local area = Astrolabe:GetMapByFile(file)
+	if area then return area.c, area.z end
+end
+
 function TomTom:GetCoord(x, y)
-	return floor(x * 10000 + 0.5) * 10000 + floor(y * 10000 + 0.5)
+	if type(x) ~= "number" or type(y) ~= "number" or not (x >= 0 and x <= 1 and y >= 0 and y <= 1) then return end
+	local xi, yi = floor(x * 10000 + 0.5), floor(y * 10000 + 0.5)
+	if yi == 10000 then return 100010000 + xi end
+	return xi * 10000 + yi
 end
+
 function TomTom:GetXY(id)
+	id = tonumber(id)
+	if not id or id < 0 or id > 100020000 or id ~= floor(id) then return end
+	if id >= 100010000 then return (id - 100010000) / 10000, 1 end
 	return floor(id / 10000) / 10000, (id % 10000) / 10000
 end
 
 do
-	-- Code courtesy ckknight
 	function GetCurrentCursorPosition()
-		local x, y = GetCursorPosition()
-		local left, top = WorldMapDetailFrame:GetLeft(), WorldMapDetailFrame:GetTop()
-		local width = WorldMapDetailFrame:GetWidth()
-		local height = WorldMapDetailFrame:GetHeight()
-		local scale = WorldMapDetailFrame:GetEffectiveScale()
-		local cx = (x/scale - left) / width
-		local cy = (top - y/scale) / height
-
-		if cx < 0 or cx > 1 or cy < 0 or cy > 1 then
-			return nil, nil
+		local map = TomTom.worldMap
+		if not map or not map.ScrollContainer:IsMouseOver() then return end
+		local x, y
+		if map.GetNormalizedCursorPosition then
+			x, y = map:GetNormalizedCursorPosition()
+		elseif map.ScrollContainer.GetNormalizedCursorPosition then
+			x, y = map.ScrollContainer:GetNormalizedCursorPosition()
 		end
-
-		return cx, cy
+		if x and y and x >= 0 and x <= 1 and y >= 0 and y <= 1 then return x, y end
 	end
 
 	local coord_fmt = "%%.%df, %%.%df"
@@ -949,36 +904,27 @@ do
 	end
 
 	function WorldMap_OnUpdate(self, elapsed)
-		local c,z,x,y = Astrolabe:GetCurrentPlayerPosition()
-		local opt = TomTom.db.profile
-
-		if not x or not y then
-			self.Player:SetText("Player: ---")
-		else
-			self.Player:SetFormattedText("Player: %s", RoundCoords(x, y, opt.mapcoords.playeraccuracy))
-		end
-
-		local cX, cY = GetCurrentCursorPosition()
-
-		if not cX or not cY then
-			self.Cursor:SetText("Cursor: ---")
-		else
-			self.Cursor:SetFormattedText("Cursor: %s", RoundCoords(cX, cY, opt.mapcoords.cursoraccuracy))
-		end
+		self.elapsed = (self.elapsed or 0) + elapsed
+		if self.elapsed < 0.05 then return end
+		self.elapsed = 0
+		local mapID = TomTom.worldMap:GetMapID()
+		local pos = mapID and C_Map.GetPlayerMapPosition(mapID, "player")
+		local opt = TomTom.profile.mapcoords
+		local x, y
+		if pos then x, y = pos:GetXY() end
+		self.Player:SetText(L["Player Coordinates"] .. ": " .. (x and y and RoundCoords(x, y, opt.playeraccuracy) or "---"))
+		x, y = GetCurrentCursorPosition()
+		self.Cursor:SetText(L["Cursor Coordinates"] .. ": " .. (x and y and RoundCoords(x, y, opt.cursoraccuracy) or "---"))
 	end
 end
 
 do 
 	function Block_OnUpdate(self, elapsed)
+		self.elapsed = (self.elapsed or 0) + elapsed
+		if self.elapsed < 0.1 then return end
+		self.elapsed = 0
 		local c,z,x,y = Astrolabe:GetCurrentPlayerPosition()
-		local opt = TomTom.db.profile
-
-		if not x or not y then
-			-- Hide the frame when we have no coordinates
-			self:Hide()
-		else
-			self.Text:SetFormattedText("%s", RoundCoords(x, y, opt.block.accuracy))
-		end
+		self.Text:SetText(x and y and RoundCoords(x, y, TomTom.profile.block.accuracy) or "---")
 	end
 
 	function Block_OnDragStart(self, button, down)
@@ -993,7 +939,9 @@ do
 
     function Block_OnClick(self, button, down) 
         local c,z,x,y = Astrolabe:GetCurrentPlayerPosition() 
-        local zone = TomTom:GetMapFile(c, z)	
+		local area = Astrolabe:GetMap(c, z)
+		local zone = area and area.name
+		if not zone or not x or not y then return end
         local desc = format("%s: %.2f, %.2f", zone, x*100, y*100) 
         TomTom:AddZWaypoint(c, z, x*100, y*100, desc) 
     end 
@@ -1003,22 +951,53 @@ local function usage()
 	ChatFrame1:AddMessage(L["|cffffff78TomTom |r/way |cffffff78Usage:|r"])
 	ChatFrame1:AddMessage(L["|cffffff78/way <x> <y> [desc]|r - Adds a waypoint at x,y with descrtiption desc"])
 	ChatFrame1:AddMessage(L["|cffffff78/way <zone> <x> <y> [desc]|r - Adds a waypoint at x,y in zone with description desc"])
+	ChatFrame1:AddMessage(L["|cffffff78/way #<mapID> <x> <y> [desc]|r - Add a waypoint by map ID"])
 	ChatFrame1:AddMessage(L["|cffffff78/way reset all|r - Resets all waypoints"])
 	ChatFrame1:AddMessage(L["|cffffff78/way reset <zone>|r - Resets all waypoints in zone"])
 end
 
-local utf8lower = utf8 and utf8.lower or string.lower
+local utf8lower = utf8 and utf8.lower or strlower or string.lower
 
 local function zoneKey(name)
-	return (utf8lower(name):gsub("[%s%p%d]", ""))
+	return (utf8lower(name):gsub("[^%w\128-\255]", ""))
 end
 
-local zlist = {}
-for cidx,c in ipairs{GetMapContinents()} do
-	for zidx,z in ipairs{GetMapZones(cidx)} do
-		zlist[zoneKey(z)] = {cidx, zidx, z}
+local function findZone(name)
+	local key = zoneKey(name)
+	local matches, rank = {}, 0
+	local id = name:match("^#(%d+)$")
+	if id then
+		local area = Astrolabe.Maps[tonumber(id)]
+		if area then return area end
+	elseif key ~= "" then
+		for _, area in pairs(Astrolabe.Maps) do
+			local zone = zoneKey(area.name)
+			local file = zoneKey(area.file)
+			local priority
+			if zone == key or file == key then
+				priority = 2
+			elseif area.kind == 3 and zone:find(key, 1, true) then
+				priority = 1
+			end
+			if priority and priority >= rank then
+				if priority > rank then matches, rank = {}, priority end
+				table.insert(matches, area)
+			end
+		end
+	end
+	if #matches == 1 then return matches[1] end
+	if #matches > 1 and #matches <= 5 then
+		local choices = {}
+		for _, area in ipairs(matches) do
+			table.insert(choices, area.name .. " (#" .. area.id .. ")")
+		end
+		table.sort(choices)
+		ChatFrame1:AddMessage(string.format(L["Found multiple matches for zone '%s'.  Did you mean: %s"], name, table.concat(choices, ", ")))
+	else
+		ChatFrame1:AddMessage(string.format(L["Found %d possible matches for zone %s.  Please be more specific"], #matches, name))
 	end
 end
+
 
 function TomTom:GetClosestWaypoint()
 	local c,z,x,y = Astrolabe:GetCurrentPlayerPosition()
@@ -1057,128 +1036,57 @@ SLASH_TOMTOM_WAYBACK1 = "/wayb"
 SLASH_TOMTOM_WAYBACK2 = "/wayback"
 SlashCmdList["TOMTOM_WAYBACK"] = function(msg)
 	local backc,backz,backx,backy = Astrolabe:GetCurrentPlayerPosition()
-	TomTom:AddZWaypoint(backc, backz, backx*100, backy*100, L["Wayback"])
+	if backx and backy then TomTom:AddZWaypoint(backc, backz, backx*100, backy*100, L["Wayback"]) end
 end
 
 SLASH_TOMTOM_WAY1 = "/way"
 SLASH_TOMTOM_WAY2 = "/tway"
 SLASH_TOMTOM_WAY3 = "/tomtomway"
+local function coordinate(token)
+	if not token then return end
+	local value = token:match("^(%d+[.,]?%d*)%%?[,;]?$")
+	if value then return tonumber((value:gsub(",", "."))) end
+end
+
 SlashCmdList["TOMTOM_WAY"] = function(msg)
 	local tokens = {}
-	for token in msg:gmatch("%S+") do table.insert(tokens, token) end
-
-	-- Lower the first token
-	if tokens[1] then
-		tokens[1] = tokens[1]:lower()
-	end
-
-	if tokens[1] == "reset" then
-		if tokens[2] == "all" then
-			if TomTom.db.profile.general.confirmremoveall then
-				StaticPopup_Show("TOMTOM_REMOVE_ALL_CONFIRM")
-			else
-				StaticPopupDialogs["TOMTOM_REMOVE_ALL_CONFIRM"].OnAccept()
-				return
-			end
-
-		elseif tokens[2] then
-			-- Reset the named zone
-			local zone = table.concat(tokens, " ", 2)
-
-			-- Find a fuzzy match for the zone
-			local matches = {}
-			zone = zoneKey(zone)
-
-			for z,entry in pairs(zlist) do
-				if z:match(zone) then
-					table.insert(matches, entry)
-				end
-			end
-
-			if #matches > 5 or #matches == 0 then
-				local msg = string.format(L["Found %d possible matches for zone %s.  Please be more specific"], #matches, tokens[2])
-				ChatFrame1:AddMessage(msg)
-				return
-			elseif #matches > 1 then
-				local poss = {}
-				for k,v in pairs(matches) do
-					table.insert(poss, v[3])
-				end
-				table.sort(poss)
-
-				ChatFrame1:AddMessage(string.format(L["Found multiple matches for zone '%s'.  Did you mean: %s"], tokens[2], table.concat(poss, ", ")))
-				return
-			end
-
-			local c,z,name = unpack(matches[1])
-			local zone = TomTom:GetMapFile(c, z)
-			if waypoints[zone] then
-				for uid in pairs(waypoints[zone]) do
-					TomTom:RemoveWaypoint(uid)
-				end
-			else
-				ChatFrame1:AddMessage(L["There were no waypoints to remove in %s"]:format(name))
-			end
-		end
-	elseif tokens[1] and not tonumber(tokens[1]) then
-		-- Find the first numeric token
-		local zoneEnd = 1
-		for idx,token in ipairs(tokens) do
-			if tonumber(token) then
-				zoneEnd = idx - 1
-				break
-			end
-		end
-
-		-- This is a waypoint set, with a zone before the coords
-		local zone = table.concat(tokens, " ", 1, zoneEnd)
-		local x,y,desc = select(zoneEnd + 1, unpack(tokens))
-
-		if desc then desc = table.concat(tokens, " ", zoneEnd + 3) end
-
-		-- Find a fuzzy match for the zone
-		local matches = {}
-		zone = zoneKey(zone)
-
-		for z,entry in pairs(zlist) do
-			if z:match(zone) then
-				table.insert(matches, entry)
-			end
-		end
-
-		if #matches ~= 1 then
-				local msg = string.format(L["Found %d possible matches for zone %s.  Please be more specific"], #matches, tokens[1])
-				ChatFrame1:AddMessage(msg)
+	for token in msg:gmatch("[^ \t\r\n]+") do table.insert(tokens, token) end
+	if not tokens[1] then return usage() end
+	if tokens[1]:lower() == "reset" then
+		if not tokens[2] then return usage() end
+		if #tokens == 2 and tokens[2]:lower() == "all" then
+			TomTom:RequestRemoveAll()
 			return
 		end
-
-		local c,z,name = unpack(matches[1])
-
-		if not x or not tonumber(x) then
-			return usage()
-		elseif not y or not tonumber(y) then
-			return usage()
+		local area = findZone(table.concat(tokens, " ", 2))
+		if not area then return end
+		local list = waypoints[area.file]
+		if not list or not next(list) then
+			ChatFrame1:AddMessage(L["There were no waypoints to remove in %s"]:format(area.name))
+			return
 		end
-
-		x = tonumber(x)
-		y = tonumber(y)
-		TomTom:AddZWaypoint(c, z, x, y, desc)
-	elseif tonumber(tokens[1]) then
-		-- A vanilla set command
-		local x,y,desc = unpack(tokens)
-		if not x or not tonumber(x) then
-			return usage()
-		elseif not y or not tonumber(y) then
-			return usage()
+		for uid in pairs(list) do TomTom:RemoveWaypoint(uid) end
+		return
+	end
+	local x, y, start, after
+	for index, token in ipairs(tokens) do
+		x, y = coordinate(token), coordinate(tokens[index+1])
+		if x and y then
+			start, after = index, index + 2
+			break
 		end
-		if desc then
-			desc = table.concat(tokens, " ", 3)
+		local a, b = token:match("^(%d+%.?%d*)[,;](%d+%.?%d*)$")
+		if a and b then
+			x, y, start, after = tonumber(a), tonumber(b), index, index + 1
+			break
 		end
-
-		x = tonumber(x)
-		y = tonumber(y)
+	end
+	if not start or x > 100 or y > 100 then return usage() end
+	local desc = tokens[after] and table.concat(tokens, " ", after)
+	if start == 1 then
 		TomTom:AddWaypoint(x, y, desc)
 	else
-		return usage()
+		local area = findZone(table.concat(tokens, " ", 1, start-1))
+		if area then TomTom:AddZWaypoint(area.c, area.z, x, y, desc) end
 	end
 end

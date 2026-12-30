@@ -38,10 +38,10 @@ local function createconfig()
 			TomTom:ShowHideCrazyArrow()
         elseif ns == "poi" then
             TomTom:EnableDisablePOIIntegration()
-		elseif opt == "otherzone" then
-			TomTom:ReloadWaypoints()
-		elseif info.arg == "minimap.enable" or info.arg == "worldmap.enable" then
-			TomTom:ReloadWaypoints()
+		elseif opt == "otherzone" or info.arg == "minimap.enable" or info.arg == "worldmap.enable" then
+			TomTom:RefreshWaypoints()
+		elseif info.arg == "general.corpse_arrow" then
+			TomTom:RefreshCorpseArrow()
 		elseif info.arg == "feeds.coords_throttle" and TomTom.UpdateCoordFeedThrottle then
 			TomTom:UpdateCoordFeedThrottle()
 		elseif info.arg == "feeds.arrow_throttle" and TomTom.UpdateArrowFeedThrottle then
@@ -363,7 +363,6 @@ local function createconfig()
 				desc = L["TomTom can hide waypoints in other zones, this setting toggles that functionality"],   
 				width = "double",
 				arg = "minimap.otherzone",
-				disabled = true,
 			},
 			tooltip = {
 				type = "toggle",
@@ -408,7 +407,6 @@ local function createconfig()
 				desc = L["TomTom can hide waypoints in other zones, this setting toggles that functionality"],   
 				width = "double",
 				arg = "worldmap.otherzone",
-				disabled = true,
 			},
 			tooltip = {
 				order = 4,
@@ -562,22 +560,21 @@ local function createconfig()
 		get = get,
 		set = set,
 		args = {
-			--[[
 			comm = {
 				type = "toggle",
-				order = 1,
+				order = 7,
 				name = L["Accept waypoints from guild and party members"],
 				width = "double",
 				arg = "comm.enable",
 			},
 			promptcomm = {
 				type = "toggle",
-				order = 2,
+				order = 8,
+				disabled = function() return not TomTom.profile.comm.enable end,
 				name = L["Prompt before accepting sent waypoints"],
 				width = "double",
 				arg = "comm.prompt",
 			},
-			--]]
 			announce = {
 				type = "toggle",
 				order = 1,
@@ -709,7 +706,7 @@ local function createBlizzOptions()
 		args = {
 			help = {
 				type = "description",
-				name = "TomTom is a simple navigation assistant",
+				name = L["TomTom is a simple navigation assistant"],
 			},
 		},
 	})

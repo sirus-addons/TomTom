@@ -6,7 +6,7 @@
 --    with the artwork.)
 ----------------------------------------------------------------------------]]
 
-local Astrolabe = DongleStub("Astrolabe-0.4-Sirus")
+local Astrolabe = DongleStub("TomTom-Astrolabe-0.4")
 local sformat = string.format
 local L = TomTomLocals
 local ldb = LibStub("LibDataBroker-1.1")
@@ -43,6 +43,7 @@ wayframe:SetWidth(56)
 wayframe:SetPoint("CENTER", 0, 0)
 wayframe:EnableMouse(true)
 wayframe:SetMovable(true)
+wayframe:SetClampedToScreen(true)
 wayframe:Hide()
 
 -- Frame used to control the scaling of the title and friends
@@ -65,17 +66,9 @@ local function OnDragStop(self, button)
 	self:StopMovingOrSizing()
 end
 
-local function OnEvent(self, event, ...)
-	if event == "ZONE_CHANGED_NEW_AREA" and TomTom.profile.arrow.enable then
-		self:Show()
-	end
-end
-
 wayframe:SetScript("OnDragStart", OnDragStart)
 wayframe:SetScript("OnDragStop", OnDragStop)
 wayframe:RegisterForDrag("LeftButton")
-wayframe:RegisterEvent("ZONE_CHANGED_NEW_AREA")
-wayframe:SetScript("OnEvent", OnEvent)
 
 wayframe.arrow = wayframe:CreateTexture(nil, "OVERLAY")
 wayframe.arrow:SetTexture("Interface\\Addons\\TomTom\\Images\\Arrow")
@@ -83,25 +76,25 @@ wayframe.arrow:SetAllPoints()
 
 local active_point, arrive_distance, showDownArrow, point_title
 
-function TomTom:SetCrazyArrow(uid, dist, title)
-	active_point = uid
-	arrive_distance = dist
-	point_title = title 
-
-	if self.profile.arrow.enable then
-		wayframe.title:SetText(title or "Unknown waypoint")
-		wayframe:Show()
-	end
-end
-
 local status = wayframe.status
 local tta = wayframe.tta
 local arrow = wayframe.arrow
 local count = 0
-local last_distance = 0
-local tta_throttle = 0
-local speed = 0
-local speed_count = 0
+local last_distance, tta_throttle, speed, speed_count = 0, 0, 0, 0
+local waiting
+
+function TomTom:SetCrazyArrow(uid, dist, title)
+	if uid and not self:IsValidWaypoint(uid) then return end
+	if uid ~= active_point then
+		last_distance, tta_throttle, speed, speed_count = 0, 0, 0, 0
+		tta:SetText("")
+		status:SetText("")
+	end
+	active_point = uid
+	arrive_distance = dist or self.profile.arrow.arrival
+	point_title = title or L["TomTom waypoint"]
+	if not wayframe.hijacked then self:ShowHideCrazyArrow() end
+end
 
 local function OnUpdate(self, elapsed)
 	if not active_point then
@@ -109,24 +102,25 @@ local function OnUpdate(self, elapsed)
 		return
 	end
 
-	local dist,x,y = TomTom:GetDistanceToWaypoint(active_point)
-
-	-- The only time we cannot calculate the distance is when the waypoint
-	-- is on another continent, or we are in an instance
-	if not dist or IsInInstance() then
-		if not TomTom:IsValidWaypoint(active_point) then
-			active_point = nil
-			-- Change the crazy arrow to point at the closest waypoint
-			if TomTom.profile.arrow.setclosest then
-				TomTom:SetClosestWaypoint()
-				return
-			end
-		end
-
+	if waiting then
+		waiting = waiting - elapsed
+		if waiting > 0 then return end
+	end
+	if not TomTom:IsValidWaypoint(active_point) then
+		active_point, waiting = nil, nil
 		self:Hide()
+		if TomTom.profile.arrow.setclosest then TomTom:SetClosestWaypoint() end
 		return
 	end
-
+	local dist = TomTom:GetDistanceToWaypoint(active_point)
+	local angle, player = TomTom:GetDirectionToWaypoint(active_point), GetPlayerFacing()
+	if not dist or IsInInstance() or dist > arrive_distance and (not angle or not player) then
+		waiting = 0.2
+		self:SetAlpha(0)
+		self:EnableMouse(false)
+		return
+	end
+	if waiting then TomTom:ShowHideCrazyArrow() end
 	status:SetText(sformat(L["%d yards"], dist))
 
 	local cell
@@ -163,10 +157,7 @@ local function OnUpdate(self, elapsed)
 			showDownArrow = false
 		end
 
-		local angle = TomTom:GetDirectionToWaypoint(active_point)
-		local player = GetPlayerFacing()
-
-		angle = angle - player
+		angle = (angle - player) % twopi
 
 		local perc = math.abs((math.pi - math.abs(angle)) / math.pi)
 
@@ -220,7 +211,9 @@ local function OnUpdate(self, elapsed)
 end
 
 function TomTom:ShowHideCrazyArrow()
-	if self.profile.arrow.enable then
+	waiting = nil
+	if self.profile.arrow.enable and (active_point or wayframe.hijacked) then
+		if not wayframe.hijacked then wayframe.title:SetText(point_title) end
 		wayframe:Show()
 
 		if self.profile.arrow.noclick then
@@ -297,6 +290,7 @@ local dropdown_info = {
 				local uid = active_point
 				local waypoints = TomTom.waypoints
 				local data = waypoints[uid]
+				if not data or not waypoints[data.zone] then return end
 				for uid in pairs(waypoints[data.zone]) do
 					TomTom:RemoveWaypoint(uid)
 				end
@@ -306,12 +300,7 @@ local dropdown_info = {
 			-- Remove all waypoints
 			text = L["Remove all waypoints"],
 			func = function()
-				if TomTom.db.profile.general.confirmremoveall then
-					StaticPopup_Show("TOMTOM_REMOVE_ALL_CONFIRM")
-				else
-					StaticPopupDialogs["TOMTOM_REMOVE_ALL_CONFIRM"].OnAccept()
-					return
-				end
+				TomTom:RequestRemoveAll()
 			end,
 		},
 	}
@@ -325,6 +314,7 @@ local function init_dropdown(self, level)
 	local info = dropdown_info[level]
 
 	-- If a value has been set, try to find it at the current level
+	if not info then return end
 	if level > 1 and UIDROPDOWNMENU_MENU_VALUE then
 		if info[UIDROPDOWNMENU_MENU_VALUE] then
 			info = info[UIDROPDOWNMENU_MENU_VALUE]
@@ -333,20 +323,26 @@ local function init_dropdown(self, level)
 
 	-- Add the buttons to the menu
 	for idx,entry in ipairs(info) do
-		if type(entry.checked) == "function" then
-			-- Make this button dynamic
-			local new = {}
-			for k,v in pairs(entry) do new[k] = v end
-			new.checked = new.checked()
-			entry = new
+		local item = {}
+		for k, v in pairs(entry) do item[k] = v end
+		if type(item.checked) == "function" then item.checked = item.checked() end
+		if item.func then
+			local fn, uid = item.func, TomTom.dropdown.uid
+			local data = TomTom.waypoints[uid]
+			item.func = function(...)
+				if data and active_point == uid and TomTom.waypoints[uid] == data then
+					return fn(...)
+				end
+			end
 		end
-		UIDropDownMenu_AddButton(entry, level)
+		UIDropDownMenu_AddButton(item, level)
 	end
 end
 
 local function WayFrame_OnClick(self, button)
 	if active_point then
 		if TomTom.db.profile.arrow.menu then
+			TomTom.dropdown.uid = active_point
 			UIDropDownMenu_Initialize(TomTom.dropdown, init_dropdown)
 			ToggleDropDownMenu(1, nil, TomTom.dropdown, "cursor", 0, 0)
 		end
@@ -375,6 +371,7 @@ end})
 wayframe:RegisterEvent("ADDON_LOADED")
 local function wayframe_OnEvent(self, event, arg1, ...)
 	if arg1 == "TomTom" then
+		self:UnregisterEvent("ADDON_LOADED")
 		if TomTom.db.profile.feeds.arrow then
 			-- Create a data feed for coordinates
 			local feed_crazy = ldb:NewDataObject("TomTom_CrazyArrow", {
@@ -422,7 +419,7 @@ local function wayframe_OnEvent(self, event, arg1, ...)
 					return
 				end
 
-				angle = angle - player
+				angle = (angle - player) % twopi
 
 				local perc = math.abs((math.pi - math.abs(angle)) / math.pi)
 
@@ -434,13 +431,13 @@ local function wayframe_OnEvent(self, event, arg1, ...)
 				feed_crazy.iconG = g
 				feed_crazy.iconB = b
 
-				cell = floor(angle / twopi * 108 + 0.5) % 108
+				local cell = floor(angle / twopi * 108 + 0.5) % 108
 				local column = cell % 9
 				local row = floor(cell / 9)
 
 				local key = column .. ":" .. row
 				feed_crazy.iconCoords = texcoords[key]
-				feed_crazy.text = point_title or "Unknown waypoint"
+				feed_crazy.text = point_title or L["TomTom waypoint"]
 			end)
 		end
 	end
@@ -480,7 +477,7 @@ wayframe:SetScript("OnEvent", wayframe_OnEvent)
 -- into consideration.  This can be accomplished by subtracting
 -- GetPlayerFacing() from the angle before passing it in.
 function TomTom:SetCrazyArrowDirection(angle)
-    cell = floor(angle / twopi * 108 + 0.5) % 108
+	local cell = floor(angle / twopi * 108 + 0.5) % 108
     local column = cell % 9
     local row = floor(cell / 9)
 
@@ -505,13 +502,15 @@ end
 function TomTom:HijackCrazyArrow(onupdate)
     wayframe:SetScript("OnUpdate", onupdate)
     wayframe.hijacked = true
-    wayframe:Show()
+	wayframe:SetAlpha(self.profile.arrow.alpha)
+	wayframe:Show()
 end
 
 -- Releases the crazy arrow by restoring the original OnUpdate script
 function TomTom:ReleaseCrazyArrow()
     wayframe:SetScript("OnUpdate", OnUpdate)
-    wayframe.hijacked = false
+	wayframe.hijacked = false
+	self:ShowHideCrazyArrow()
 end
 
 -- Returns whether or not the crazy arrow is currently hijacked
